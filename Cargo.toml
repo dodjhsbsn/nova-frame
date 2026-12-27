@@ -1,0 +1,15 @@
+[package]
+name = "nova-frame"
+version = "0.4.0-alpha.1"
+edition = "2024"
+description = "Experimental Ethernet II frame engine with one-shot transmit permits and bounded receive queues"
+license = "MIT"
+repository = "https://github.com/dodjhsbsn/nova-frame"
+readme = "README.md"
+publish = false
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"

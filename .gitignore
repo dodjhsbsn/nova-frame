@@ -1,0 +1,12 @@
+/target/
+/server-lab/
+/.env
+.env.*
+*.pem
+*.p12
+*.key
+*.log
+*.pcap
+*.pcapng
+/.venv/
+__pycache__/
