@@ -16,7 +16,7 @@ impl Stream {
     }
 }
 
-fn expected(buf: &[u8], full: bool) -> Result<(), Reject> {
+pub(crate) fn expected(buf: &[u8], full: bool) -> Result<(), Reject> {
     if buf.len() < 60 || buf.len() > 1514 {
         return Err(Reject::Length);
     }

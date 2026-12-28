@@ -12,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 
+import soak
+
 ROOT = Path(__file__).resolve().parents[1]
 CASES = [
     ("undersize", "MIN..=MAX).contains(&raw.len()", "59..=MAX).contains(&raw.len()", "all_lengths_and_types"),
@@ -42,7 +44,7 @@ CASES = [
 
 
 WORKER_CASES = [
-    ("trailing data", "input.read(&mut [0u8])? != 0", "false",
+    ("trailing data", "has_suffix(&mut input)?", "false",
      "reject_corruption_without_emitting_partial_results"),
     ("wrong magic", 'if &magic != b"NVR1"', "if false",
      "reject_corruption_without_emitting_partial_results"),
@@ -50,16 +52,21 @@ WORKER_CASES = [
      "process_pressure_recovery_and_metadata_only"),
     ("empty dequeue", "                9\n", "                8\n",
      "process_pressure_recovery_and_metadata_only"),
-    ("skip EOF at record limit", "if input.read(&mut [0u8])? != 0",
-     "if count < MAX_RECORDS && input.read(&mut [0u8])? != 0",
+    ("skip EOF at record limit", "if has_suffix(&mut input)?",
+     "if count < MAX_RECORDS && has_suffix(&mut input)?",
      "maximum_batch_requires_a_clean_end"),
 ]
 
 
 PIPE_CASES = [
-    ("read error mistaken for EOF", "input.read(&mut [0u8])? != 0",
-     "input.read(&mut [0u8]).unwrap_or(0) != 0",
+    ("short frame misreports depth", "port.queued() as u8",
+     "port.queued() as u8 + u8::from(len == 13)", "ingress::fuzz::mutated_batches"),
+    ("read error mistaken for EOF", "has_suffix(&mut input)?",
+     "has_suffix(&mut input).unwrap_or(false)",
      "ingress::tests::read_error_is_not_a_clean_eof"),
+    ("abort on interrupted EOF probe", "io::ErrorKind::Interrupted => continue",
+     "io::ErrorKind::Interrupted => return Err(e)",
+     "ingress::tests::interrupted_end_check_retries_before_committing"),
     ("accept short report", "output.write_all(&report[..2 * count])?;",
      "let _ = output.write(&report[..2 * count])?;",
      "ingress::tests::incomplete_report_is_an_error"),
@@ -153,8 +160,13 @@ def main():
     parser.add_argument("--skip-mutations", action="store_true")
     parser.add_argument("--windows-gnu", action="store_true",
                         help="Use the cached Rust 1.92.0 Windows x64 GNU linker (see README)")
-    parser.add_argument("--quick", action="store_true", help="Run debug Rust tests only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quick", action="store_true", help="Run debug Rust tests only")
+    mode.add_argument("--soak", type=int, metavar="N",
+                      help="Only run fuzz and pressure for N cycles (0: until interrupted)")
     options = parser.parse_args()
+    if options.soak is not None and (options.soak < 0 or options.skip_mutations):
+        parser.error("--soak requires N >= 0 and cannot be combined with --skip-mutations")
     seed = options.seed if options.seed is not None else secrets.randbits(64)
     if not 0 <= seed < 2**64:
         parser.error("Expected a u64 seed")
@@ -163,6 +175,8 @@ def main():
         replay += " --windows-gnu"
     if options.skip_mutations:
         replay += " --skip-mutations"
+    if options.soak is not None:
+        replay += f" --soak {options.soak}"
     print(f"Replay with {replay}", flush=True)
     if options.windows_gnu:
         with tempfile.TemporaryDirectory(prefix="nova-gnu-") as tmp:
@@ -173,6 +187,9 @@ def main():
 
 
 def verify(options, seed):
+    if options.soak is not None:
+        soak.run(seed, options.soak, 10_000_000)
+        return
     if options.quick:
         subprocess.run(["cargo", "test", "--offline", "--locked"], cwd=ROOT, check=True, timeout=180)
         print("PASS quick (debug Rust tests only)", flush=True)
@@ -200,6 +217,7 @@ def verify(options, seed):
                    cwd=ROOT, check=True, timeout=180)
     subprocess.run([sys.executable, "tools/loopback_check.py", "--binary", binary, "--seed", str(seed)],
                    cwd=ROOT, check=True, timeout=120)
+    soak.run(seed, 1, 1_000_000)
     if not options.skip_mutations:
         mutations()
     scope = "mutations skipped" if options.skip_mutations else "including mutations"
@@ -207,4 +225,7 @@ def verify(options, seed):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

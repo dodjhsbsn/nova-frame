@@ -6,6 +6,20 @@ use std::io::{self, Read, Write};
 
 const MAX_RECORDS: usize = 4096;
 
+#[cfg(test)]
+mod fuzz;
+
+// Match read_exact's handling of transient interruptions. Only a successful
+// zero-byte read proves that there is no trailing data.
+fn has_suffix(input: &mut impl Read) -> io::Result<bool> {
+    loop {
+        match input.read(&mut [0u8]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result.map(|n| n != 0),
+        }
+    }
+}
+
 pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let mut magic = [0; 4];
@@ -40,10 +54,7 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
         }
         row[1] = port.queued() as u8;
     }
-    if input.read(&mut [0u8])? != 0
-        || port.take_output().is_some()
-        || port.stats().emitted_bytes != 0
-    {
+    if has_suffix(&mut input)? || port.take_output().is_some() || port.stats().emitted_bytes != 0 {
         return Err(invalid());
     }
     output.write_all(&report[..2 * count])?;
@@ -128,6 +139,35 @@ mod tests {
             let error = serve(bytes[..n].chain(Broken), &mut out).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "offset={n}");
             assert!(out.is_empty(), "offset={n}");
+        }
+    }
+
+    #[test]
+    fn interrupted_end_check_retries_before_committing() {
+        struct InterruptedOnce<'a>(&'a [u8], bool);
+        impl Read for InterruptedOnce<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                if !self.1 {
+                    self.1 = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(dst)
+            }
+        }
+        for suffix in [&[][..], &[1][..]] {
+            let mut out = Vec::new();
+            let batch = sample();
+            let result = serve(
+                batch.as_slice().chain(InterruptedOnce(suffix, false)),
+                &mut out,
+            );
+            if suffix.is_empty() {
+                result.unwrap();
+                assert_eq!(out, [0, 1, 8, 0, 9, 0]);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert!(out.is_empty());
+            }
         }
     }
 
