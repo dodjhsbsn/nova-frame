@@ -1,5 +1,7 @@
 """Run the offline verification cycle. Only temporary copies are mutated."""
 import argparse
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +30,14 @@ CASES = [
      "paired_grants_are_restricted_and_revoke_on_mismatch"),
     ("foreign permit in paired mode", "self.peer.is_some_and(|peer| dst != peer)", "false",
      "paired_grants_are_restricted_and_revoke_on_mismatch"),
+    ("reuse old budget for same destination", "self.revoke();",
+     "if self.permit.as_ref().is_some_and(|g| g.dst == dst) { return Ok(()); } self.revoke();",
+     "every_wire_budget_replaces_the_previous_limit"),
+    ("RX rejection cancels TX grant", "let result = self.admit(raw);",
+     "let result = self.admit(raw); if result.is_err() { self.revoke(); }",
+     "receive_pressure_preserves_permits_and_pending_output"),
+    ("FIFO ignores head after wrap", "(self.head + self.count) % SLOTS", "self.count % SLOTS",
+     "receive_pressure_preserves_permits_and_pending_output"),
 ]
 
 
@@ -39,6 +50,19 @@ WORKER_CASES = [
      "process_pressure_recovery_and_metadata_only"),
     ("empty dequeue", "                9\n", "                8\n",
      "process_pressure_recovery_and_metadata_only"),
+    ("skip EOF at record limit", "if input.read(&mut [0u8])? != 0",
+     "if count < MAX_RECORDS && input.read(&mut [0u8])? != 0",
+     "maximum_batch_requires_a_clean_end"),
+]
+
+
+PIPE_CASES = [
+    ("read error mistaken for EOF", "input.read(&mut [0u8])? != 0",
+     "input.read(&mut [0u8]).unwrap_or(0) != 0",
+     "ingress::tests::read_error_is_not_a_clean_eof"),
+    ("accept short report", "output.write_all(&report[..2 * count])?;",
+     "let _ = output.write(&report[..2 * count])?;",
+     "ingress::tests::incomplete_report_is_an_error"),
 ]
 
 
@@ -69,6 +93,7 @@ def mutations():
         suites = [
             ("lib.rs", "--test", "boundaries", CASES),
             ("ingress.rs", "--test", "worker", WORKER_CASES),
+            ("ingress.rs", "--bin", "nova-frame", PIPE_CASES),
             ("loopback.rs", "--test", "loopback", LOOP_CASES),
             ("loopback.rs", "--bin", "nova-frame", LINK_CASES),
         ]
@@ -94,13 +119,64 @@ def run_mutants(work, env, args, cases, source, clean):
         print(f"DETECTED {name} -> {case}", flush=True)
 
 
+def windows_gnu(work):
+    """Use Rust's matching self-contained MinGW, without changing global PATH."""
+    target = "x86_64-pc-windows-gnu"
+    package = f"rust-mingw-1.92.0-{target}"
+    path = Path.home() / ".cache" / "nova-frame" / (package + ".tar.xz")
+    if not path.is_file():
+        raise SystemExit(f"Missing {path}. See Windows GNU setup in README.md")
+    if not subprocess.check_output(["rustc", "-V"], timeout=15).startswith(b"rustc 1.92.0 "):
+        raise SystemExit("--windows-gnu requires Rust 1.92.0 and its matching rust-mingw")
+    with path.open("rb") as source:
+        archive = source.read(6 * 1024 * 1024)
+    # rust-mingw xz_hash from the Rust 1.92.0 distribution manifest.
+    if hashlib.sha256(archive).hexdigest() != "2487737162915cf6f5addec5e3c472ed89e801bf163c6f6733d87806af44294e":
+        raise SystemExit(f"Unexpected rust-mingw checksum: {path}")
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:xz") as bundle:
+        bundle.extractall(work, filter="data")
+    root = work / package / "rust-mingw" / "lib" / "rustlib" / target
+    tools = root / "bin" / "self-contained"
+    libs = root / "lib" / "self-contained"
+    os.environ.update(
+        CARGO_BUILD_TARGET=target,
+        CARGO_TARGET_DIR=str(work / "target"),
+        CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=str(tools / "x86_64-w64-mingw32-gcc.exe"),
+        CARGO_ENCODED_RUSTFLAGS=f"-Lnative={libs}\x1f-Clink-self-contained=yes",
+        PATH=str(tools) + os.pathsep + os.environ["PATH"],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int)
     parser.add_argument("--skip-mutations", action="store_true")
+    parser.add_argument("--windows-gnu", action="store_true",
+                        help="Use the cached Rust 1.92.0 Windows x64 GNU linker (see README)")
+    parser.add_argument("--quick", action="store_true", help="Run debug Rust tests only")
     options = parser.parse_args()
     seed = options.seed if options.seed is not None else secrets.randbits(64)
-    print(f"Replay with python tools/verify.py --seed {seed}", flush=True)
+    if not 0 <= seed < 2**64:
+        parser.error("Expected a u64 seed")
+    replay = "python tools/verify.py" + (" --quick" if options.quick else f" --seed {seed}")
+    if options.windows_gnu:
+        replay += " --windows-gnu"
+    if options.skip_mutations:
+        replay += " --skip-mutations"
+    print(f"Replay with {replay}", flush=True)
+    if options.windows_gnu:
+        with tempfile.TemporaryDirectory(prefix="nova-gnu-") as tmp:
+            windows_gnu(Path(tmp))
+            verify(options, seed)
+    else:
+        verify(options, seed)
+
+
+def verify(options, seed):
+    if options.quick:
+        subprocess.run(["cargo", "test", "--offline", "--locked"], cwd=ROOT, check=True, timeout=180)
+        print("PASS quick (debug Rust tests only)", flush=True)
+        return
     for args in [
         ["fmt", "--check"],
         ["clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warnings"],
@@ -126,6 +202,8 @@ def main():
                    cwd=ROOT, check=True, timeout=120)
     if not options.skip_mutations:
         mutations()
+    scope = "mutations skipped" if options.skip_mutations else "including mutations"
+    print(f"PASS verify seed={seed} ({scope})", flush=True)
 
 
 if __name__ == "__main__":

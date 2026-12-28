@@ -171,3 +171,100 @@ fn million_queue_pressure_and_recovery() {
     b.inject(&example()).unwrap();
     assert_eq!(b.receiver().pop(), Some(example().as_slice()));
 }
+
+#[test]
+fn every_wire_budget_replaces_the_previous_limit() {
+    let mut a = Port::paired(A, B).unwrap();
+    let body = [0xa5; 1501];
+    let mut total = 0;
+    for limit in 60..=1514 {
+        let capacity = limit - 14;
+        a.authorize(B, 1514).unwrap();
+        a.authorize(B, limit).unwrap();
+        let mut tx = a.sender();
+        assert_eq!(
+            tx.send(B, EXPERIMENT, &body[..capacity + 1]),
+            Err(TxError::Budget),
+            "limit={limit}"
+        );
+        assert_eq!(tx.send(B, EXPERIMENT, &[]), Err(TxError::NoPermit));
+        assert!(a.take_output().is_none());
+
+        a.authorize(B, 60).unwrap();
+        a.authorize(B, limit).unwrap();
+        assert_eq!(
+            a.sender().send(B, EXPERIMENT, &body[..capacity]),
+            Ok(limit),
+            "limit={limit}"
+        );
+        let raw = a.take_output().unwrap();
+        assert_eq!(&raw[..14], &example()[..14]);
+        assert_eq!(&raw[14..], &body[..capacity]);
+        total += limit as u64;
+        assert_eq!(a.stats().emitted_bytes, total);
+    }
+}
+
+#[test]
+fn receive_pressure_preserves_permits_and_pending_output() {
+    // Cross all four permit / pending-output states with a full, wrapping FIFO.
+    for pending in [false, true] {
+        for granted in [false, true] {
+            let mut b = Port::paired(B, A).unwrap();
+            if pending {
+                b.authorize(A, 60).unwrap();
+                b.sender().send(A, EXPERIMENT, b"old").unwrap();
+            }
+            if granted {
+                b.authorize(A, 60).unwrap();
+            }
+            let mut input = example();
+            for id in 0..192u8 {
+                input[14] = id;
+                if id >= 64 {
+                    assert_eq!(b.inject(&input), Err(Reject::Full));
+                    let mut wrong = input;
+                    wrong[11] = 3;
+                    assert_eq!(b.inject(&wrong), Err(Reject::Source));
+                    assert_eq!(b.inject(&input[..59]), Err(Reject::Length));
+                    let mut oldest = example();
+                    oldest[14] = id - 64;
+                    assert_eq!(b.receiver().pop(), Some(oldest.as_slice()));
+                }
+                b.inject(&input).unwrap();
+            }
+            assert_eq!(b.queued(), 64);
+            assert_eq!(
+                b.stats(),
+                Stats {
+                    accepted: 192,
+                    full: 128,
+                    denied: 128,
+                    malformed: 128,
+                    emitted_bytes: if pending { 60 } else { 0 },
+                }
+            );
+            let wanted = match (granted, pending) {
+                (false, _) => Err(TxError::NoPermit),
+                (true, true) => Err(TxError::Busy),
+                (true, false) => Ok(60),
+            };
+            assert_eq!(b.sender().send(A, EXPERIMENT, b"new"), wanted);
+            if pending || granted {
+                let mut wire = [0; 60];
+                wire[..6].copy_from_slice(&A);
+                wire[6..12].copy_from_slice(&B);
+                wire[12..14].copy_from_slice(&[0x88, 0xb5]);
+                wire[14..17].copy_from_slice(if pending { b"old" } else { b"new" });
+                assert_eq!(b.take_output(), Some(wire.as_slice()));
+            }
+            assert!(b.take_output().is_none());
+            assert_eq!(b.sender().send(A, EXPERIMENT, &[]), Err(TxError::NoPermit));
+            for id in 128..192 {
+                input[14] = id;
+                assert_eq!(b.receiver().pop(), Some(input.as_slice()));
+            }
+            assert!(b.receiver().pop().is_none());
+        }
+    }
+}

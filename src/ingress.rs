@@ -111,4 +111,33 @@ mod tests {
             assert!(out.is_empty());
         }
     }
+
+    #[test]
+    fn read_error_is_not_a_clean_eof() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        let bytes = sample();
+        // Include the EOF probe after the final complete record.
+        for n in 0..=bytes.len() {
+            let mut out = Vec::new();
+            let error = serve(bytes[..n].chain(Broken), &mut out).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "offset={n}");
+            assert!(out.is_empty(), "offset={n}");
+        }
+    }
+
+    #[test]
+    fn incomplete_report_is_an_error() {
+        let bytes = sample();
+        for capacity in 0..6 {
+            let mut sink = [0; 6];
+            let error = serve(&bytes[..], &mut sink[..capacity]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        }
+    }
 }

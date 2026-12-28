@@ -31,6 +31,37 @@ cargo test --offline --locked
 python tools/verify.py --seed 20261229
 ```
 
+### 怎么选测试
+
+| 目的 | 在项目根目录执行 | 验收条件 |
+| --- | --- | --- |
+| 改动后快速检查 | `cargo test --offline --locked` | 所有测试通过，包括两项编译期权限检查 |
+| 复现一轮完整测试 | `python tools/verify.py --seed 20261228` | 退出码为 0，末行显示 `PASS verify seed=20261228 (including mutations)` |
+| 换一组输入再测 | `python tools/verify.py` | 保存第一行复跑命令，失败时记录步骤或批次号 |
+
+完整验证只使用合成数据、临时源码副本、标准管道和本机回环。先看未修改的版本能否全部通过，再看故意改错的副本能否触发指定测试失败。编译错误、超时和跑错用例都不能算检出了故障。`--skip-mutations` 可临时跳过故障注入。通过这些检查仍不能证明物理网卡上的交付或对端身份。
+
+### Windows GNU 测试
+
+Windows x64 缺少 MSVC 的 `link.exe` 时，可以使用 Rust 1.92.0 配套的 GNU 链接器。已准备好组件的电脑直接运行下面两条命令中的一条。第一条只跑调试版 Rust 测试，第二条执行完整验证。去掉 `--seed 20261228` 可换随机种子。
+
+```powershell
+python tools/verify.py --windows-gnu --quick
+python tools/verify.py --windows-gnu --seed 20261228
+```
+
+新电脑需先安装 Rust 1.92.0（含 rustfmt 和 Clippy）、支持 tar 解包过滤的 Python（建议 3.12 或更新版本），再联网准备一次组件。
+
+```powershell
+rustup target add x86_64-pc-windows-gnu
+$cache = Join-Path $HOME '.cache\nova-frame'
+New-Item -ItemType Directory -Force -Path $cache | Out-Null
+$file = 'rust-mingw-1.92.0-x86_64-pc-windows-gnu.tar.xz'
+Invoke-WebRequest "https://static.rust-lang.org/dist/2025-12-11/$file" -OutFile (Join-Path $cache $file)
+```
+
+脚本先按 Rust 1.92.0 发布清单核对压缩包的 SHA-256，再解压到临时目录。编译产物随测试结束清理，不修改默认工具链和系统 PATH。该选项固定使用 1.92.0，升级时需同步复核组件和校验值。
+
 欢迎提交可复现的问题和修复。请附上系统、工具链版本、失败命令、随机种子和最小合成样本。不要附带密钥、真实报文或个人配置。
 
 ## 运行与复测

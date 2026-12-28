@@ -85,3 +85,29 @@ fn reject_corruption_without_emitting_partial_results() {
     let fresh = worker(&buf);
     assert_eq!(fresh.stdout, [0, 1]);
 }
+
+#[test]
+fn maximum_batch_requires_a_clean_end() {
+    // At the largest legal input, even the last byte still matters.
+    let mut batch = b"NVR1\x10\x00".to_vec();
+    let mut raw = [0xb7; 1514];
+    raw[..60].copy_from_slice(&frame(0x88b5));
+    let mut expected = Vec::new();
+    for n in 0..4096 {
+        batch.extend([0x05, 0xea]);
+        batch.extend_from_slice(&raw);
+        expected.extend(if n < 64 { [0, n as u8 + 1] } else { [7, 64] });
+    }
+    let len = batch.len();
+    let valid = worker(&batch);
+    assert!(valid.status.success() && valid.stderr.is_empty());
+    assert_eq!(valid.stdout, expected);
+
+    batch.push(0);
+    for size in [len - 1, len + 1] {
+        let bad = worker(&batch[..size]);
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(bad.stdout.is_empty(), "partial report for size={size}");
+        assert!(bad.stderr.len() < 100 && !bad.stderr.contains(&0xb7));
+    }
+}
